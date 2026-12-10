@@ -1,12 +1,12 @@
 {
   "_metadata": { "major_version": 2 },
   "display_information": {
-    "name": "tuxbot",
+    "name": "tuxAI",
     "description": "Kernel AI assistant: debug, triage, k-genesis bringup, IPCat lookups"
   },
   "features": {
     "app_home": { "messages_tab_enabled": true, "messages_tab_read_only_enabled": false },
-    "bot_user": { "display_name": "tuxbot", "always_online": true }
+    "bot_user": { "display_name": "tuxAI", "always_online": true }
   },
   "oauth_config": {
     "scopes": {
