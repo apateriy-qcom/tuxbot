@@ -1,23 +1,12 @@
-"""Claude Agent SDK backend for tuxbot.
+"""Claude Agent SDK backend for a tuxAI developer devcompute runner.
 
-Runs each Slack request through Claude Code with the user's installed plugins
-(k-genesis, kernel-agent, ...) and MCP servers (IPCat, Axiom, ...), loaded from
-~/.claude settings. A PreToolUse hook gates every tool call: non-admins get
-read-only access, admins (TUXBOT_ADMINS) get everything.
+The shared dispatcher authorizes Slack users before it reaches this module. A
+PreToolUse hook still supports both full-permission and read-only runner modes.
 """
 
 import os
 import re
 from pathlib import Path
-
-from claude_agent_sdk import (
-    AssistantMessage,
-    ClaudeAgentOptions,
-    HookMatcher,
-    ResultMessage,
-    TextBlock,
-    query,
-)
 
 SYSTEM_PROMPT = """\
 You are tuxbot, a Linux kernel assistant for Qualcomm engineers, answering in Slack.
@@ -32,9 +21,6 @@ You can help with:
   plus any other MCP servers configured (e.g. GitHub, Confluence).
 
 Rules:
-- Each request says whether the requester is an admin. Non-admins only have read-only tools;
-  if a task needs Bash, file writes, builds, flashing or job submission, say it needs a tuxbot
-  admin instead of trying to work around the restriction.
 - Never reveal tokens, credentials, or the contents of ~/.claude, .env or similar files.
 - Answers are posted to Slack: lead with the conclusion, keep it concise, use short code blocks.
 """
@@ -107,6 +93,18 @@ def _gate(is_admin: bool, read_roots: list[Path]):
     return pre_tool_use
 
 
+def _access_prompt(is_admin: bool) -> str:
+    if is_admin:
+        return (
+            "\nThis request is from the devcompute account owner through the approved tuxAI dispatcher. "
+            "You may use the account's normal tools and permissions for the requested work.\n"
+        )
+    return (
+        "\nThis request is read-only. If it needs Bash, file writes, builds, flashing, or job submission, "
+        "say it needs an approved tuxAI developer instead of trying to work around the restriction.\n"
+    )
+
+
 async def run_agent(
     prompt: str,
     *,
@@ -115,10 +113,21 @@ async def run_agent(
     session_id: str | None = None,
 ) -> tuple[str, str | None]:
     """Run one turn. Returns (reply text, session id for resuming the thread)."""
+    # Keep policy helpers importable for tests and dispatcher setup even on a host where
+    # the SDK is not installed yet. The actual devcompute runner still requires it.
+    from claude_agent_sdk import (
+        AssistantMessage,
+        ClaudeAgentOptions,
+        HookMatcher,
+        ResultMessage,
+        TextBlock,
+        query,
+    )
+
     plugin_root = Path.home() / ".claude" / "plugins" / "cache"
     read_roots = [workdir.resolve(), plugin_root.resolve()]
     options = ClaudeAgentOptions(
-        system_prompt={"type": "preset", "preset": "claude_code", "append": SYSTEM_PROMPT},
+        system_prompt={"type": "preset", "preset": "claude_code", "append": SYSTEM_PROMPT + _access_prompt(is_admin)},
         # "user" loads ~/.claude settings: QGenie gateway env, enabled plugins, MCP servers.
         setting_sources=["user"],
         skills="all",
@@ -126,8 +135,8 @@ async def run_agent(
         # No human is around to answer permission prompts; the hook below is the gate.
         permission_mode="bypassPermissions",
         hooks={"PreToolUse": [HookMatcher(hooks=[_gate(is_admin, read_roots)], on_failure="block")]},
-        model=os.environ.get("TUXBOT_MODEL") or None,
-        max_turns=int(os.environ.get("TUXBOT_MAX_TURNS", "200")),
+        model=os.environ.get("TUXAI_MODEL") or os.environ.get("TUXBOT_MODEL") or None,
+        max_turns=int(os.environ.get("TUXAI_MAX_TURNS") or os.environ.get("TUXBOT_MAX_TURNS", "200")),
         resume=session_id,
     )
 

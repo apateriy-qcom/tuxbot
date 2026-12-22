@@ -2,7 +2,7 @@
   "_metadata": { "major_version": 2 },
   "display_information": {
     "name": "tuxAI",
-    "description": "Kernel AI assistant: debug, triage, k-genesis bringup, IPCat lookups"
+    "description": "Kernel AI assistant for permitted kernel developers"
   },
   "features": {
     "app_home": { "messages_tab_enabled": true, "messages_tab_read_only_enabled": false },
