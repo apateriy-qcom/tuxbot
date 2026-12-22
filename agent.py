@@ -111,6 +111,8 @@ async def run_agent(
     is_admin: bool,
     workdir: Path,
     session_id: str | None = None,
+    model: str | None = None,
+    max_turns: int | None = None,
 ) -> tuple[str, str | None]:
     """Run one turn. Returns (reply text, session id for resuming the thread)."""
     # Keep policy helpers importable for tests and dispatcher setup even on a host where
@@ -135,8 +137,8 @@ async def run_agent(
         # No human is around to answer permission prompts; the hook below is the gate.
         permission_mode="bypassPermissions",
         hooks={"PreToolUse": [HookMatcher(hooks=[_gate(is_admin, read_roots)], on_failure="block")]},
-        model=os.environ.get("TUXAI_MODEL") or os.environ.get("TUXBOT_MODEL") or None,
-        max_turns=int(os.environ.get("TUXAI_MAX_TURNS") or os.environ.get("TUXBOT_MAX_TURNS", "200")),
+        model=model or os.environ.get("TUXAI_MODEL") or os.environ.get("TUXBOT_MODEL") or None,
+        max_turns=max_turns or int(os.environ.get("TUXAI_MAX_TURNS") or os.environ.get("TUXBOT_MAX_TURNS", "200")),
         resume=session_id,
     )
 

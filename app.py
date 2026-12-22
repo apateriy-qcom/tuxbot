@@ -50,6 +50,23 @@ def chunks(text: str) -> list[str]:
     return out + [text]
 
 
+def session_options(text: str) -> tuple[str | None, bool, str]:
+    """Extract optional leading --profile NAME and --new controls from a request."""
+    profile = None
+    new_session = False
+    while text:
+        if text == "--new" or text.startswith("--new "):
+            new_session = True
+            text = text[5:].lstrip()
+            continue
+        match = re.match(r"^--profile\s+([A-Za-z0-9_-]+)(?:\s+|$)", text)
+        if not match:
+            break
+        profile = match.group(1)
+        text = text[match.end():].lstrip()
+    return profile, new_session, text
+
+
 async def download_files(files: list[dict], token: str) -> list[tuple[str, bytes]]:
     """Download bounded attachments only after authorization has succeeded."""
     saved: list[tuple[str, bytes]] = []
@@ -87,55 +104,69 @@ async def handle(event: dict, client) -> None:
     thread_ts = event.get("thread_ts") or ("dm" if is_dm else event["ts"])
     key = (channel, thread_ts)
     text = re.sub(r"<@[A-Z0-9]+>", "", event.get("text", "")).strip()
+    requested_profile, new_session, text = session_options(text)
     if user not in targets:
         await reject(event, client, "You are not permitted to use tuxAI.")
         return
     assert session_store is not None and runner is not None
-    session = session_store.get_or_create(channel, thread_ts, user)
-    if session.owner != user:
-        await reject(event, client, "This tuxAI session belongs to a different user. Start a new thread or DM.")
-        return
+    target = targets[user]
+    async with thread_locks[key]:
+        # Serializing lifecycle changes with turns prevents --new from overwriting an active session.
+        session = session_store.get(channel, thread_ts)
+        if session and session.owner != user:
+            await reject(event, client, "This tuxAI session belongs to a different user. Start a new thread or DM.")
+            return
+        if new_session and session:
+            session_store.delete(channel, thread_ts)
+            session = None
+        if session and requested_profile and requested_profile != session.profile:
+            await reject(event, client, "This session already has a profile. Use `--new --profile <name>` to start over.")
+            return
+        profile_name = requested_profile or (session.profile if session else target.default_profile)
+        if profile_name not in target.profiles:
+            await reject(event, client, f"Profile `{profile_name}` is not configured for your tuxAI session.")
+            return
+        session = session or session_store.get_or_create(channel, thread_ts, user, profile_name)
 
-    await client.reactions_add(channel=channel, timestamp=event["ts"], name="eyes")
-    placeholder_args = {"channel": channel, "text": "Working on it…"}
-    if thread := reply_thread(event):
-        placeholder_args["thread_ts"] = thread
-    placeholder = await client.chat_postMessage(**placeholder_args)
-
-    ok = True
-    try:
-        files = await download_files(event.get("files", []), client.token)
-        prompt = f"Requester: <@{user}> (permitted user; runs on this user's devcompute)\n"
-        prompt += f"\n{text or 'Please analyse the attached files.'}"
-
-        async with thread_locks[key], runs:
-            # Another event may have waited on this lock; fetch the newest resume ID.
-            current_session = session_store.get(channel, thread_ts)
-            assert current_session is not None
-            reply, agent_session_id = await runner.run(
-                targets[user], prompt=prompt, session_id=current_session.agent_session_id,
-                conversation={"channel": channel, "thread_ts": thread_ts}, files=files,
-            )
-            session_store.set_agent_session_id(channel, thread_ts, agent_session_id)
-    except RemoteRunError as e:
-        log.warning("devcompute run failed for user=%s channel=%s: %s", user, channel, e)
-        reply, ok = "The devcompute agent is unavailable. Please try again or contact the tuxAI administrator.", False
-    except Exception as e:
-        log.exception("agent run failed")
-        reply, ok = "Sorry, the tuxAI request failed. Please try again or contact the administrator.", False
-
-    parts = chunks(reply)
-    await client.chat_update(
-        channel=channel, ts=placeholder["ts"], text=parts[0][:3000],
-        blocks=[{"type": "markdown", "text": parts[0]}],
-    )
-    for part in parts[1:]:
-        args = {"channel": channel, "text": part[:3000], "blocks": [{"type": "markdown", "text": part}]}
+        await client.reactions_add(channel=channel, timestamp=event["ts"], name="eyes")
+        placeholder_args = {"channel": channel, "text": "Working on it…"}
         if thread := reply_thread(event):
-            args["thread_ts"] = thread
-        await client.chat_postMessage(**args)
-    await client.reactions_remove(channel=channel, timestamp=event["ts"], name="eyes")
-    await client.reactions_add(channel=channel, timestamp=event["ts"], name="white_check_mark" if ok else "x")
+            placeholder_args["thread_ts"] = thread
+        placeholder = await client.chat_postMessage(**placeholder_args)
+
+        ok = True
+        try:
+            files = await download_files(event.get("files", []), client.token)
+            prompt = f"Requester: <@{user}> (permitted user; runs on this user's devcompute)\n"
+            prompt += f"\n{text or 'Please analyse the attached files.'}"
+
+            async with runs:
+                current_session = session_store.get(channel, thread_ts)
+                assert current_session is not None
+                reply, agent_session_id = await runner.run(
+                    target, profile_name=current_session.profile, prompt=prompt, session_id=current_session.agent_session_id,
+                    conversation={"channel": channel, "thread_ts": thread_ts}, files=files,
+                )
+                session_store.set_agent_session_id(channel, thread_ts, agent_session_id)
+        except RemoteRunError as e:
+            log.warning("devcompute run failed for user=%s channel=%s: %s", user, channel, e)
+            reply, ok = "The devcompute agent is unavailable. Please try again or contact the tuxAI administrator.", False
+        except Exception:
+            log.exception("agent run failed")
+            reply, ok = "Sorry, the tuxAI request failed. Please try again or contact the administrator.", False
+
+        parts = chunks(reply)
+        await client.chat_update(
+            channel=channel, ts=placeholder["ts"], text=parts[0][:3000],
+            blocks=[{"type": "markdown", "text": parts[0]}],
+        )
+        for part in parts[1:]:
+            args = {"channel": channel, "text": part[:3000], "blocks": [{"type": "markdown", "text": part}]}
+            if thread := reply_thread(event):
+                args["thread_ts"] = thread
+            await client.chat_postMessage(**args)
+        await client.reactions_remove(channel=channel, timestamp=event["ts"], name="eyes")
+        await client.reactions_add(channel=channel, timestamp=event["ts"], name="white_check_mark" if ok else "x")
 
 
 @app.event("app_mention")

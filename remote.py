@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+PROFILE_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
 
 class TargetConfigError(ValueError):
     pass
@@ -28,6 +30,8 @@ class Target:
     identity_file: str | None = None
     port: int = 22
     known_hosts_file: str | None = None
+    profiles: tuple[str, ...] = ("claude",)
+    default_profile: str = "claude"
 
 
 def load_targets(path: Path) -> dict[str, Target]:
@@ -61,6 +65,17 @@ def load_targets(path: Path) -> dict[str, Target]:
         for optional in ("identity_file", "known_hosts_file"):
             if optional in value and (not isinstance(value[optional], str) or not value[optional]):
                 raise TargetConfigError(f"Target {slack_user_id} has an invalid {optional}")
+        profiles = value.get("profiles", ["claude"])
+        if (
+            not isinstance(profiles, list)
+            or not profiles
+            or not all(isinstance(profile, str) and profile and set(profile) <= PROFILE_NAME_CHARS for profile in profiles)
+            or len(set(profiles)) != len(profiles)
+        ):
+            raise TargetConfigError(f"Target {slack_user_id} has invalid profiles")
+        default_profile = value.get("default_profile", profiles[0])
+        if not isinstance(default_profile, str) or default_profile not in profiles:
+            raise TargetConfigError(f"Target {slack_user_id} has an invalid default_profile")
         targets[slack_user_id] = Target(
             slack_user_id=slack_user_id,
             host=host,
@@ -69,6 +84,8 @@ def load_targets(path: Path) -> dict[str, Target]:
             identity_file=value.get("identity_file"),
             port=port,
             known_hosts_file=value.get("known_hosts_file"),
+            profiles=tuple(profiles),
+            default_profile=default_profile,
         )
     return targets
 
@@ -81,6 +98,7 @@ class RemoteRunner:
         self,
         target: Target,
         *,
+        profile_name: str,
         prompt: str,
         session_id: str | None,
         conversation: dict[str, str],
@@ -88,6 +106,7 @@ class RemoteRunner:
     ) -> tuple[str, str | None]:
         request = {
             "prompt": prompt,
+            "profile_name": profile_name,
             "session_id": session_id,
             "conversation": conversation,
             "files": [

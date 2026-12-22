@@ -36,9 +36,11 @@ class FakeClient:
 class FakeRunner:
     def __init__(self):
         self.session_ids = []
+        self.profiles = []
 
-    async def run(self, _target, *, session_id, **_kwargs):
+    async def run(self, _target, *, session_id, profile_name, **_kwargs):
         self.session_ids.append(session_id)
+        self.profiles.append(profile_name)
         return "remote answer", "claude-session-1"
 
 
@@ -47,8 +49,11 @@ class RoutingTest(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.client = FakeClient()
         self.runner = FakeRunner()
-        target = Target("UX", "devcompute", "alice", ("runner",))
-        tuxai_app.targets = {"UX": target, "UY": Target("UY", "devcompute", "bob", ("runner",))}
+        target = Target("UX", "devcompute", "alice", ("runner",), profiles=("claude", "codex"))
+        tuxai_app.targets = {
+            "UX": target,
+            "UY": Target("UY", "devcompute", "bob", ("runner",), profiles=("claude", "codex")),
+        }
         tuxai_app.session_store = SessionStore(Path(self.temp.name) / "sessions.sqlite3")
         tuxai_app.runner = self.runner
 
@@ -59,8 +64,8 @@ class RoutingTest(unittest.TestCase):
         tuxai_app.runner = None
 
     @staticmethod
-    def event(user, *, ts="1.0", thread_ts=None):
-        result = {"channel": "C1", "user": user, "ts": ts, "text": "<@BOT> help"}
+    def event(user, *, ts="1.0", thread_ts=None, text="<@BOT> help"):
+        result = {"channel": "C1", "user": user, "ts": ts, "text": text}
         if thread_ts:
             result["thread_ts"] = thread_ts
         return result
@@ -80,6 +85,19 @@ class RoutingTest(unittest.TestCase):
         asyncio.run(tuxai_app.handle(self.event("UY", ts="1.1", thread_ts="1.0"), self.client))
         self.assertEqual(self.runner.session_ids, [None])
         self.assertIn("belongs to a different user", self.client.posts[-1]["text"])
+
+    def test_owner_can_select_an_allowlisted_profile_on_first_turn(self):
+        asyncio.run(tuxai_app.handle(self.event("UX", text="<@BOT> --profile codex help"), self.client))
+        self.assertEqual(self.runner.profiles, ["codex"])
+        self.assertEqual(tuxai_app.session_store.get("C1", "1.0").profile, "codex")
+
+    def test_owner_can_reset_and_switch_profile(self):
+        asyncio.run(tuxai_app.handle(self.event("UX"), self.client))
+        asyncio.run(tuxai_app.handle(
+            self.event("UX", ts="1.1", thread_ts="1.0", text="<@BOT> --new --profile codex help"), self.client
+        ))
+        self.assertEqual(self.runner.profiles, ["claude", "codex"])
+        self.assertEqual(self.runner.session_ids, [None, None])
 
 
 if __name__ == "__main__":

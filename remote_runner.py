@@ -3,7 +3,7 @@
 This program is installed with tuxAI on every permitted developer's devcompute.
 The shared Slack dispatcher invokes it through a dedicated SSH key.  It reads one
 JSON request from stdin and writes one JSON response to stdout; credentials are
-loaded only from this local account's Claude configuration.
+loaded only from this local account's selected agent configuration.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from pathlib import Path
 from agent import run_agent
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
+PROFILE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _safe_part(value: str) -> str:
@@ -42,6 +43,128 @@ def save_files(files: list[dict], workdir: Path, conversation: dict) -> list[Pat
     return saved
 
 
+def load_profiles() -> dict[str, dict]:
+    """Load provider settings locally; this file never crosses the shared dispatcher."""
+    path_value = os.environ.get("TUXAI_PROFILES_FILE")
+    if not path_value:
+        return {"claude": {"provider": "claude"}}
+    try:
+        profiles = json.loads(Path(path_value).read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot load local tuxAI profiles: {exc}") from exc
+    if not isinstance(profiles, dict):
+        raise ValueError("Local tuxAI profiles must be a JSON object")
+    return profiles
+
+
+def profile_for(request: dict) -> dict:
+    name = request.get("profile_name")
+    if not isinstance(name, str) or not PROFILE_NAME.fullmatch(name):
+        raise ValueError("Invalid tuxAI profile name")
+    profile = load_profiles().get(name)
+    if not isinstance(profile, dict) or not isinstance(profile.get("provider"), str):
+        raise ValueError(f"Profile {name!r} is not configured on this devcompute")
+    return profile
+
+
+async def run_process(command: list[str], request: dict, workdir: Path) -> tuple[str, str | None]:
+    process = await asyncio.create_subprocess_exec(
+        *command,
+        cwd=workdir,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _stderr = await process.communicate(json.dumps(request).encode())
+    if process.returncode:
+        raise RuntimeError(f"Profile runner exited with status {process.returncode}")
+    try:
+        response = json.loads(stdout)
+        reply = response["reply"]
+        session_id = response.get("session_id")
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise RuntimeError("Profile runner returned an invalid response") from exc
+    if not isinstance(reply, str) or (session_id is not None and not isinstance(session_id, str)):
+        raise RuntimeError("Profile runner returned an invalid response")
+    return reply, session_id
+
+
+async def run_codex(profile: dict, request: dict, workdir: Path) -> tuple[str, str | None]:
+    """Use Codex CLI JSONL mode so a Slack thread maps to a Codex exec session."""
+    executable = profile.get("executable", "codex")
+    sandbox = profile.get("sandbox", "workspace-write")
+    if not isinstance(executable, str) or sandbox not in {"read-only", "workspace-write", "danger-full-access"}:
+        raise ValueError("Codex profile has an invalid executable or sandbox")
+    if profile.get("trust_project", False) not in (True, False):
+        raise ValueError("Codex profile trust_project must be a boolean")
+    session_id = request.get("session_id")
+    args = [executable, "exec", "--json", "--cd", str(workdir)]
+    if session_id:
+        if not isinstance(session_id, str):
+            raise ValueError("Invalid Codex session ID")
+        args.extend(["--sandbox", sandbox, "resume", session_id, "-"])
+    else:
+        model = profile.get("model")
+        if model is not None:
+            if not isinstance(model, str):
+                raise ValueError("Codex profile model must be a string")
+            args.extend(["--model", model])
+        args.extend(["--sandbox", sandbox])
+        if profile.get("trust_project") is True:
+            args.append("--trust")
+        args.append("-")
+
+    process = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=workdir,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _stderr = await process.communicate(request["prompt"].encode())
+    if process.returncode:
+        raise RuntimeError(f"Codex exited with status {process.returncode}")
+
+    thread_id = session_id
+    reply = None
+    try:
+        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Codex returned invalid JSONL") from exc
+    for event in events:
+        if event.get("type") == "thread.started" and isinstance(event.get("thread_id"), str):
+            thread_id = event["thread_id"]
+        item = event.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+            reply = item["text"]
+    if reply is None or thread_id is None:
+        raise RuntimeError("Codex did not return a final response or session ID")
+    return reply, thread_id
+
+
+async def run_profile(profile: dict, request: dict, workdir: Path) -> tuple[str, str | None]:
+    provider = profile["provider"]
+    if provider == "claude":
+        model = profile.get("model")
+        max_turns = profile.get("max_turns")
+        if model is not None and not isinstance(model, str):
+            raise ValueError("Claude profile model must be a string")
+        if max_turns is not None and (not isinstance(max_turns, int) or max_turns < 1):
+            raise ValueError("Claude profile max_turns must be a positive integer")
+        return await run_agent(
+            request["prompt"], is_admin=True, workdir=workdir,
+            session_id=request.get("session_id"), model=model, max_turns=max_turns,
+        )
+    if provider == "codex":
+        return await run_codex(profile, request, workdir)
+    if provider == "command":
+        command = profile.get("command")
+        if not isinstance(command, list) or not command or not all(isinstance(arg, str) and arg for arg in command):
+            raise ValueError("Command profile needs a non-empty command array")
+        return await run_process(command, request, workdir)
+    raise ValueError(f"Unsupported tuxAI provider: {provider}")
+
+
 async def main() -> None:
     request = json.loads(sys.stdin.buffer.read())
     workdir = Path(os.environ.get("TUXAI_WORKDIR", Path(__file__).parent / "work")).resolve()
@@ -51,14 +174,9 @@ async def main() -> None:
     if files:
         prompt += "\n\nAttached files on this devcompute:\n" + "".join(f"- {path}\n" for path in files)
 
-    # The dispatcher only invokes this program for this account's allowlisted Slack ID.
-    # The agent therefore has that account's normal devcompute permissions.
-    reply, session_id = await run_agent(
-        prompt,
-        is_admin=True,
-        workdir=workdir,
-        session_id=request.get("session_id"),
-    )
+    request["prompt"] = prompt
+    # Provider commands and credentials are configured locally on this devcompute.
+    reply, session_id = await run_profile(profile_for(request), request, workdir)
     sys.stdout.write(json.dumps({"reply": reply, "session_id": session_id}) + "\n")
 
 

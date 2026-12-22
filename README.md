@@ -3,12 +3,13 @@
 `tuxAI` is a shared Slack dispatcher for a small, configured kernel-team allowlist.
 It never runs an AI agent or holds an LLM/QGenie key on the shared devcompute.
 Instead it sends each allowed developer's requests through SSH to a `remote_runner.py`
-process on that developer's own devcompute, where Claude Code, plugins, MCP servers,
-tokens, Unix permissions, and working files already belong to that developer.
+process on that developer's own devcompute. Each developer selects from locally configured
+agent profiles—Claude, Codex, or a custom runner—using their own credentials, tools, Unix
+permissions, and working files.
 
 ```
 Slack thread / DM ──► shared tuxAI dispatcher ──SSH──► developer devcompute
-       C1/1.2                 session binding                Claude session
+       C1/1.2                 session binding                selected agent session
 ```
 
 ## Security model
@@ -18,9 +19,9 @@ Slack thread / DM ──► shared tuxAI dispatcher ──SSH──► developer
   agent is contacted.
 - The first permitted requester owns a Slack thread. A different permitted user
   cannot join or take over that session; they start their own thread or DM.
-- A channel root mention creates one session. Replies in its Slack thread resume the
-  same remote Claude session. A DM is one continuing session per DM channel.
-- `sessions.sqlite3` on the shared host persists the Slack-to-Claude session ID across
+- A channel root mention creates one session with a selected profile. Replies in its Slack
+  thread resume that same remote agent session. A DM is one continuing session per DM channel.
+- `sessions.sqlite3` on the shared host persists the Slack-to-agent session ID and profile across
   dispatcher restarts. It contains no API keys.
 - Slack files are downloaded only after authorization and are copied over SSH to the
   owner's devcompute under `TUXAI_WORKDIR/slack/`.
@@ -57,9 +58,12 @@ Set `TUXAI_TARGETS_FILE` in `.env` to a non-world-readable JSON file, such as
     "command": [
       "/usr/bin/env",
       "TUXAI_WORKDIR=/local/mnt/workspace/tuxai",
+      "TUXAI_PROFILES_FILE=/home/alice/.config/tuxai/profiles.json",
       "/home/alice/tuxai/.venv/bin/python",
       "/home/alice/tuxai/remote_runner.py"
-    ]
+    ],
+    "profiles": ["claude", "codex", "local-agent"],
+    "default_profile": "claude"
   },
   "U0456BOB": {
     "host": "bob-devcompute.example",
@@ -69,9 +73,12 @@ Set `TUXAI_TARGETS_FILE` in `.env` to a non-world-readable JSON file, such as
     "command": [
       "/usr/bin/env",
       "TUXAI_WORKDIR=/local/mnt/workspace/tuxai",
+      "TUXAI_PROFILES_FILE=/home/bob/.config/tuxai/profiles.json",
       "/home/bob/tuxai/.venv/bin/python",
       "/home/bob/tuxai/remote_runner.py"
-    ]
+    ],
+    "profiles": ["codex", "claude"],
+    "default_profile": "codex"
   }
 }
 ```
@@ -100,21 +107,53 @@ one connection only.
 ## Developer devcompute setup
 
 Each allowed developer clones the same revision of this repository on their devcompute,
-installs `requirements.txt`, configures Claude Code/QGenie normally for their own Unix
-account, and makes the `command` from `targets.json` executable. `remote_runner.py` reads
-one JSON request from standard input, calls `agent.py`, and writes one response. It is not
-a network listener and does not accept Slack credentials.
+installs `requirements.txt`, and makes the `command` from `targets.json` executable.
+`remote_runner.py` reads one JSON request from standard input, invokes the selected local
+profile, and writes one response. It is not a network listener and does not accept Slack
+credentials.
+
+Profiles live only on the developer's devcompute. Set `TUXAI_PROFILES_FILE` in the fixed
+remote command or SSH forced command to a private JSON file, for example:
+
+```json
+{
+  "claude": {
+    "provider": "claude",
+    "model": "opus",
+    "max_turns": 200
+  },
+  "codex": {
+    "provider": "codex",
+    "model": "gpt-6.2-sol",
+    "sandbox": "workspace-write",
+    "trust_project": true
+  },
+  "local-agent": {
+    "provider": "command",
+    "command": ["/home/alice/bin/team-agent-runner"]
+  }
+}
+```
+
+`claude` uses the locally installed Claude Agent SDK and its local authentication.
+`codex` uses the locally authenticated Codex CLI and persists/resumes its `codex exec`
+thread. The `command` provider is an integration point for another locally installed agent:
+it receives the tuxAI JSON request on standard input and must emit
+`{"reply":"...","session_id":"..."}` on standard output. API keys remain in the provider's
+own local authentication/configuration, never in Slack or the shared dispatcher.
 
 If their QGenie/LLM token expires, they renew it locally on their devcompute. No Slack
 message, shared dispatcher restart, or target-file edit is needed.
 
 ## Session behavior
 
-- In a channel: mention `@tuxAI` in a new root message. Continue the work in that Slack
-  thread; this stays on the creator's devcompute session.
-- In a DM: every subsequent message reuses that DM's session.
-- To start fresh: use a new channel root mention or a new DM conversation. There is no
-  cross-user handoff of a session.
+- In a channel: mention `@tuxAI --profile codex <request>` in a new root message. Omit
+  `--profile` to use the configured default. Continue the work in that Slack thread; it
+  stays on the creator's devcompute and selected agent session.
+- In a DM: every subsequent message reuses that DM's session and profile.
+- To reset a session or change agent profile, the owner sends
+  `@tuxAI --new --profile claude <request>` in the same thread/DM. A reset begins a new
+  backend session; no cross-user handoff is possible.
 
 `TUXAI_MAX_CONCURRENCY` (default `2`) caps concurrent remote turns. `TUXAI_REMOTE_TIMEOUT`
 (default `1800` seconds) limits a single remote turn.
