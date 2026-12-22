@@ -109,6 +109,9 @@ one connection only.
 
 Each allowed developer clones the same revision of this repository on their devcompute,
 installs `requirements.txt`, and makes the `command` from `targets.json` executable.
+`scripts/install_runner.sh "<dispatcher public key>"` does this. It creates `.venv` and a
+default profiles file, adds the restricted `authorized_keys` entry, and prints the
+`targets.json` entry for the admin.
 `remote_runner.py` reads one JSON request from standard input, invokes the selected local
 profile, and writes one response. It is not a network listener and does not accept Slack
 credentials.
