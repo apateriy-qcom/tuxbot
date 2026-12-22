@@ -27,7 +27,9 @@ CHUNK = 11000  # markdown blocks allow 12k chars per message
 WELCOME_REQUESTS = {"", "hi", "hello", "help", "start"}
 
 app = AsyncApp(token=os.environ["SLACK_BOT_TOKEN"])
-runs = asyncio.Semaphore(int(os.environ.get("TUXAI_MAX_CONCURRENCY") or os.environ.get("TUXBOT_MAX_CONCURRENCY", "2")))
+MAX_CONCURRENCY = int(os.environ.get("TUXAI_MAX_CONCURRENCY") or os.environ.get("TUXBOT_MAX_CONCURRENCY", "2"))
+# Per user: each owner runs on their own devcompute, so one user's long builds must not block others.
+user_runs: defaultdict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(MAX_CONCURRENCY))
 thread_locks: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
 tasks: set[asyncio.Task] = set()  # keep references so running tasks aren't garbage collected
 targets: dict[str, Target] = {}
@@ -178,7 +180,7 @@ async def handle(event: dict, client) -> None:
             prompt = f"Requester: <@{user}> (permitted user; runs on this user's devcompute)\n"
             prompt += f"\n{text or 'Please analyse the attached files.'}"
 
-            async with runs:
+            async with user_runs[user]:
                 current_session = session_store.get(channel, thread_ts)
                 assert current_session is not None
                 reply, agent_session_id = await runner.run(
@@ -223,6 +225,27 @@ async def on_dm(event, client):
     if event.get("subtype") not in (None, "file_share"):
         return
     spawn(handle(event, client))
+
+
+@app.event("member_joined_channel")
+async def on_member_joined(event, client, context):
+    await check_inviter(event, client, context.bot_user_id)
+
+
+async def check_inviter(event: dict, client, bot_user_id: str) -> None:
+    """Leave any channel tuxAI was added to by someone outside the allowlist."""
+    if event.get("user") != bot_user_id:
+        return
+    inviter = event.get("inviter")
+    if inviter in targets:
+        return
+    # Fail closed: an add without a recorded inviter can't be attributed to a permitted user.
+    log.warning("leaving channel=%s: added by non-permitted inviter=%s", event["channel"], inviter)
+    who = f"<@{inviter}>" if inviter else "an unknown user"
+    await client.chat_postMessage(
+        channel=event["channel"], text=f"tuxAI was added by {who}, who is not permitted to add it. Leaving.",
+    )
+    await client.conversations_leave(channel=event["channel"])
 
 
 async def main():

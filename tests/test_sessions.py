@@ -1,9 +1,11 @@
+import asyncio
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
-from remote import TargetConfigError, load_targets
+import remote
+from remote import RemoteRunError, RemoteRunner, Target, TargetConfigError, load_targets
 from session_store import SessionStore
 
 
@@ -45,6 +47,24 @@ class TargetConfigTest(unittest.TestCase):
             path.write_text(json.dumps({"U123": {"host": "d", "user": "alice"}}))
             with self.assertRaises(TargetConfigError):
                 load_targets(path)
+
+
+class RemoteRunnerTest(unittest.TestCase):
+    def test_failure_includes_remote_stderr(self):
+        real_exec = remote.asyncio.create_subprocess_exec
+
+        async def fake_ssh(*_args, **kwargs):
+            return await real_exec("sh", "-c", "echo 'claude: QGenie token expired' >&2; exit 3", **kwargs)
+
+        remote.asyncio.create_subprocess_exec = fake_ssh
+        try:
+            with self.assertRaisesRegex(RemoteRunError, "status 3: claude: QGenie token expired"):
+                asyncio.run(RemoteRunner(30).run(
+                    Target("UX", "devcompute", "alice", ("runner",)), profile_name="claude", prompt="hi",
+                    session_id=None, conversation={"channel": "C1", "thread_ts": "1.0"}, files=[],
+                ))
+        finally:
+            remote.asyncio.create_subprocess_exec = real_exec
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import asyncio
 import os
 import tempfile
 import unittest
+from collections import defaultdict
 from pathlib import Path
 
 os.environ.setdefault("SLACK_BOT_TOKEN", "xoxb-test-token")
@@ -18,6 +19,7 @@ class FakeClient:
         self.posts = []
         self.updates = []
         self.reactions = []
+        self.left = []
 
     async def chat_postMessage(self, **kwargs):
         self.posts.append(kwargs)
@@ -32,6 +34,9 @@ class FakeClient:
     async def reactions_remove(self, **kwargs):
         self.reactions.append(("remove", kwargs))
 
+    async def conversations_leave(self, **kwargs):
+        self.left.append(kwargs["channel"])
+
 
 class FakeRunner:
     def __init__(self):
@@ -41,6 +46,19 @@ class FakeRunner:
     async def run(self, _target, *, session_id, profile_name, **_kwargs):
         self.session_ids.append(session_id)
         self.profiles.append(profile_name)
+        return "remote answer", "claude-session-1"
+
+
+class BlockingRunner:
+    """Holds every run open until released, to observe which runs start concurrently."""
+
+    def __init__(self):
+        self.started = []
+        self.release = None
+
+    async def run(self, target, **_kwargs):
+        self.started.append(target.slack_user_id)
+        await self.release.wait()
         return "remote answer", "claude-session-1"
 
 
@@ -56,6 +74,7 @@ class RoutingTest(unittest.TestCase):
         }
         tuxai_app.session_store = SessionStore(Path(self.temp.name) / "sessions.sqlite3")
         tuxai_app.runner = self.runner
+        tuxai_app.user_runs = defaultdict(lambda: asyncio.Semaphore(tuxai_app.MAX_CONCURRENCY))
 
     def tearDown(self):
         self.temp.cleanup()
@@ -115,6 +134,50 @@ class RoutingTest(unittest.TestCase):
         self.assertTrue(self.client.updates[0]["text"].startswith(
             "*tuxAI* · User: <@UX> · Session: `C1/1.0` · Profile: `claude`\n\n"
         ))
+
+    def test_concurrency_limit_is_per_user(self):
+        runner = BlockingRunner()
+        tuxai_app.runner = runner
+        tuxai_app.user_runs = defaultdict(lambda: asyncio.Semaphore(1))
+
+        async def scenario():
+            runner.release = asyncio.Event()
+            runs = [
+                asyncio.create_task(tuxai_app.handle(self.event(user, ts=ts), self.client))
+                for user, ts in (("UX", "1.0"), ("UX", "2.0"), ("UY", "3.0"))
+            ]
+            for _ in range(20):
+                await asyncio.sleep(0)
+            started = sorted(runner.started)
+            runner.release.set()
+            await asyncio.gather(*runs)
+            return started
+
+        # UX's second thread waits for UX's first; UY is not blocked by UX.
+        self.assertEqual(asyncio.run(scenario()), ["UX", "UY"])
+        self.assertEqual(sorted(runner.started), ["UX", "UX", "UY"])
+
+    def test_bot_leaves_channel_when_added_by_unlisted_user(self):
+        event = {"type": "member_joined_channel", "user": "UBOT", "channel": "C9", "inviter": "UZ"}
+        asyncio.run(tuxai_app.check_inviter(event, self.client, "UBOT"))
+        self.assertEqual(self.client.left, ["C9"])
+        self.assertIn("not permitted", self.client.posts[0]["text"])
+
+    def test_bot_leaves_channel_when_inviter_is_unknown(self):
+        event = {"type": "member_joined_channel", "user": "UBOT", "channel": "C9"}
+        asyncio.run(tuxai_app.check_inviter(event, self.client, "UBOT"))
+        self.assertEqual(self.client.left, ["C9"])
+
+    def test_bot_stays_when_added_by_permitted_user(self):
+        event = {"type": "member_joined_channel", "user": "UBOT", "channel": "C9", "inviter": "UX"}
+        asyncio.run(tuxai_app.check_inviter(event, self.client, "UBOT"))
+        self.assertEqual(self.client.left, [])
+        self.assertEqual(self.client.posts, [])
+
+    def test_other_members_joining_are_ignored(self):
+        event = {"type": "member_joined_channel", "user": "UZ", "channel": "C9", "inviter": "UZ"}
+        asyncio.run(tuxai_app.check_inviter(event, self.client, "UBOT"))
+        self.assertEqual(self.client.left, [])
 
 
 if __name__ == "__main__":

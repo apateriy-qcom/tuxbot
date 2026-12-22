@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+STDERR_TAIL = 2000  # characters of remote stderr kept for the dispatcher log
 PROFILE_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 
 
@@ -131,7 +132,7 @@ class RemoteRunner:
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, _stderr = await asyncio.wait_for(
+            stdout, stderr = await asyncio.wait_for(
                 process.communicate(json.dumps(request).encode()), timeout=self.timeout_seconds
             )
         except TimeoutError:
@@ -139,7 +140,9 @@ class RemoteRunner:
             await process.wait()
             raise RemoteRunError("The devcompute agent timed out")
         if process.returncode:
-            raise RemoteRunError(f"The devcompute runner exited with status {process.returncode}")
+            # Logged by the dispatcher only; Slack users get a generic message.
+            detail = stderr.decode(errors="replace").strip()[-STDERR_TAIL:]
+            raise RemoteRunError(f"The devcompute runner exited with status {process.returncode}: {detail}")
         try:
             response = json.loads(stdout)
             reply = response["reply"]

@@ -73,9 +73,8 @@ async def run_process(command: list[str], request: dict, workdir: Path) -> tuple
         cwd=workdir,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
     )
-    stdout, _stderr = await process.communicate(json.dumps(request).encode())
+    stdout, _ = await process.communicate(json.dumps(request).encode())
     if process.returncode:
         raise RuntimeError(f"Profile runner exited with status {process.returncode}")
     try:
@@ -119,9 +118,8 @@ async def run_codex(profile: dict, request: dict, workdir: Path) -> tuple[str, s
         cwd=workdir,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
     )
-    stdout, _stderr = await process.communicate(request["prompt"].encode())
+    stdout, _ = await process.communicate(request["prompt"].encode())
     if process.returncode:
         raise RuntimeError(f"Codex exited with status {process.returncode}")
 

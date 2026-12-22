@@ -28,10 +28,11 @@ Slack thread / DM ──► shared tuxAI dispatcher ──SSH──► developer
 - Do **not** put an API key in Slack, `.env`, or `targets.json`. Configure QGenie or
   the LLM credential interactively in each developer's `~/.claude` on their own host.
 
-The app can reject users and protect sessions, but it cannot prove which person clicked
-Slack's **Invite to channel** or installed the app. Restrict app installation and channel
-invites in Slack workspace/Enterprise app-management policy to the same kernel-team
-administrators. The bot's runtime allowlist is the enforcement point for all use.
+When tuxAI is added to a channel by someone outside the allowlist, or Slack reports no
+inviter, it posts a notice and leaves. Slack cannot stop anyone from removing the bot, and
+the app cannot control who installs it, so restrict app installation in Slack
+workspace/Enterprise app-management policy to the same kernel-team administrators. The
+bot's runtime allowlist is the enforcement point for all use.
 
 ## Shared dispatcher setup
 
@@ -159,5 +160,5 @@ message, shared dispatcher restart, or target-file edit is needed.
   `@tuxAI --new --profile claude <request>` in the same thread/DM. A reset begins a new
   backend session; no cross-user handoff is possible.
 
-`TUXAI_MAX_CONCURRENCY` (default `2`) caps concurrent remote turns. `TUXAI_REMOTE_TIMEOUT`
+`TUXAI_MAX_CONCURRENCY` (default `2`) caps concurrent remote turns per user. `TUXAI_REMOTE_TIMEOUT`
 (default `1800` seconds) limits a single remote turn.
