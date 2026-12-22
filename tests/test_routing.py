@@ -64,7 +64,7 @@ class RoutingTest(unittest.TestCase):
         tuxai_app.runner = None
 
     @staticmethod
-    def event(user, *, ts="1.0", thread_ts=None, text="<@BOT> help"):
+    def event(user, *, ts="1.0", thread_ts=None, text="<@BOT> analyse this panic"):
         result = {"channel": "C1", "user": user, "ts": ts, "text": text}
         if thread_ts:
             result["thread_ts"] = thread_ts
@@ -74,6 +74,17 @@ class RoutingTest(unittest.TestCase):
         asyncio.run(tuxai_app.handle(self.event("UZ"), self.client))
         self.assertEqual(self.runner.session_ids, [])
         self.assertEqual(self.client.posts[0]["text"], "You are not permitted to use tuxAI.")
+
+    def test_initial_greeting_identifies_tuxai_owner_and_session(self):
+        asyncio.run(tuxai_app.handle(self.event("UX", text="<@BOT> hello"), self.client))
+        self.assertEqual(self.runner.session_ids, [])
+        message = self.client.posts[0]["text"]
+        self.assertIn("*tuxAI*", message)
+        self.assertIn("<@UX>", message)
+        self.assertIn("`C1/1.0`", message)
+        self.assertIn("`claude`", message)
+        session = tuxai_app.session_store.get("C1", "1.0")
+        self.assertEqual(session.owner, "UX")
 
     def test_thread_owner_reuses_their_remote_session(self):
         asyncio.run(tuxai_app.handle(self.event("UX"), self.client))
@@ -87,7 +98,7 @@ class RoutingTest(unittest.TestCase):
         self.assertIn("belongs to a different user", self.client.posts[-1]["text"])
 
     def test_owner_can_select_an_allowlisted_profile_on_first_turn(self):
-        asyncio.run(tuxai_app.handle(self.event("UX", text="<@BOT> --profile codex help"), self.client))
+        asyncio.run(tuxai_app.handle(self.event("UX", text="<@BOT> --profile codex analyse this panic"), self.client))
         self.assertEqual(self.runner.profiles, ["codex"])
         self.assertEqual(tuxai_app.session_store.get("C1", "1.0").profile, "codex")
 
@@ -98,6 +109,12 @@ class RoutingTest(unittest.TestCase):
         ))
         self.assertEqual(self.runner.profiles, ["claude", "codex"])
         self.assertEqual(self.runner.session_ids, [None, None])
+
+    def test_agent_reply_identifies_owner_session_and_profile(self):
+        asyncio.run(tuxai_app.handle(self.event("UX"), self.client))
+        self.assertTrue(self.client.updates[0]["text"].startswith(
+            "*tuxAI* · User: <@UX> · Session: `C1/1.0` · Profile: `claude`\n\n"
+        ))
 
 
 if __name__ == "__main__":

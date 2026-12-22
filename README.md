@@ -150,6 +150,10 @@ message, shared dispatcher restart, or target-file edit is needed.
 - In a channel: mention `@tuxAI --profile codex <request>` in a new root message. Omit
   `--profile` to use the configured default. Continue the work in that Slack thread; it
   stays on the creator's devcompute and selected agent session.
+- A bare mention, `hi`, `hello`, `help`, or `start` opens an owned tuxAI session and returns
+  a local welcome showing the Slack user, selected profile, and stable `channel/thread`
+  session reference. It does not consume an agent turn; the first substantive request starts
+  the selected backend agent session. Every agent response repeats that tuxAI identity header.
 - In a DM: every subsequent message reuses that DM's session and profile.
 - To reset a session or change agent profile, the owner sends
   `@tuxAI --new --profile claude <request>` in the same thread/DM. A reset begins a new

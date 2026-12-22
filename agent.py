@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 SYSTEM_PROMPT = """\
-You are tuxbot, a Linux kernel assistant for Qualcomm engineers, answering in Slack.
+You are tuxAI, a Linux kernel assistant for Qualcomm engineers, answering in Slack.
 
 You can help with:
 - Debug: analyse kernel oops/panic/BUG/WARN logs, call traces, dmesg, KASAN/lockdep reports.
@@ -68,12 +68,12 @@ def check_tool(tool_name: str, tool_input: dict, is_admin: bool, read_roots: lis
     if tool_name.startswith("mcp__"):
         if _mcp_is_read_only(tool_name):
             return None
-        return f"{tool_name} can change state and is limited to tuxbot admins."
+        return f"{tool_name} can change state and is limited to tuxAI admins."
     if tool_name not in READ_ONLY_TOOLS:
-        return f"{tool_name} is limited to tuxbot admins; non-admins have read-only access."
+        return f"{tool_name} is limited to tuxAI admins; non-admins have read-only access."
     for key in PATH_KEYS:
         if key in tool_input and not _under(tool_input[key], read_roots):
-            return f"Reading {tool_input[key]} is outside the directories tuxbot exposes to non-admins."
+            return f"Reading {tool_input[key]} is outside the directories tuxAI exposes to non-admins."
     return None
 
 

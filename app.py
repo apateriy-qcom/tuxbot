@@ -24,6 +24,7 @@ WORKDIR = Path(
 ).resolve()
 MAX_FILE_BYTES = 20 * 1024 * 1024
 CHUNK = 11000  # markdown blocks allow 12k chars per message
+WELCOME_REQUESTS = {"", "hi", "hello", "help", "start"}
 
 app = AsyncApp(token=os.environ["SLACK_BOT_TOKEN"])
 runs = asyncio.Semaphore(int(os.environ.get("TUXAI_MAX_CONCURRENCY") or os.environ.get("TUXBOT_MAX_CONCURRENCY", "2")))
@@ -90,6 +91,37 @@ def reply_thread(event: dict) -> str | None:
     return event.get("thread_ts") or event["ts"]
 
 
+def session_reference(session) -> str:
+    """A stable, user-visible Slack identifier for this tuxAI conversation."""
+    return f"{session.channel}/{session.thread_ts}"
+
+
+def response_prefix(session) -> str:
+    """Identify tuxAI, the session owner, and binding on every agent response."""
+    return (
+        f"*tuxAI* · User: <@{session.owner}> · "
+        f"Session: `{session_reference(session)}` · Profile: `{session.profile}`\n\n"
+    )
+
+
+def welcome_message(session) -> str:
+    """Provide a local welcome without spending an agent turn or token."""
+    return f"""Hi <@{session.owner}>! I'm *tuxAI* — happy to help with Linux kernel work on this devcompute.
+
+*Your tuxAI session:* `{session_reference(session)}`
+*Profile:* `{session.profile}`
+
+A few things I can do:
+
+- *Debug:* paste a panic/oops/WARN/KASAN log and I'll triage it
+- *Triage:* classify a failure, point to the likely subsystem, commit, or owner
+- *Bringup:* SoC or driver bringup with k-genesis
+- *Upstream flow:* build, flash, validate, or submit a patch with kernel-agent
+- *HW lookups:* registers, IRQs, GPIOs, and clocks via IPCat or clockdrivergen
+
+What do you need?"""
+
+
 async def reject(event: dict, client, message: str) -> None:
     kwargs = {"channel": event["channel"], "text": message}
     if thread := reply_thread(event):
@@ -126,7 +158,13 @@ async def handle(event: dict, client) -> None:
         if profile_name not in target.profiles:
             await reject(event, client, f"Profile `{profile_name}` is not configured for your tuxAI session.")
             return
+        is_new_session = session is None
         session = session or session_store.get_or_create(channel, thread_ts, user, profile_name)
+        # A bare mention or greeting starts an owned session and shows the local help text.
+        # It intentionally does not create a billable provider session until the first request.
+        if is_new_session and not new_session and text.casefold().strip() in WELCOME_REQUESTS:
+            await reject(event, client, welcome_message(session))
+            return
 
         await client.reactions_add(channel=channel, timestamp=event["ts"], name="eyes")
         placeholder_args = {"channel": channel, "text": "Working on it…"}
@@ -155,6 +193,7 @@ async def handle(event: dict, client) -> None:
             log.exception("agent run failed")
             reply, ok = "Sorry, the tuxAI request failed. Please try again or contact the administrator.", False
 
+        reply = response_prefix(session) + reply
         parts = chunks(reply)
         await client.chat_update(
             channel=channel, ts=placeholder["ts"], text=parts[0][:3000],
