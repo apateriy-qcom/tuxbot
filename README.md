@@ -146,6 +146,11 @@ it receives the tuxAI JSON request on standard input and must emit
 `{"reply":"...","session_id":"..."}` on standard output. API keys remain in the provider's
 own local authentication/configuration, never in Slack or the shared dispatcher.
 
+Because SSH forced commands don't read shell startup files, `remote_runner.py` imports the
+`ANTHROPIC_*`, `CLAUDE_*`, `QGENIE_*` and proxy variables that the developer's `~/.bashrc` sets
+(other variables are ignored; tcsh `.cshrc` is not read). Claude Code still lets the `env` block in
+`~/.claude/settings.json` override them, so keep a stale token out of that file.
+
 If their QGenie/LLM token expires, they renew it locally on their devcompute. No Slack
 message, shared dispatcher restart, or target-file edit is needed.
 

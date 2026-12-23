@@ -13,6 +13,7 @@ import base64
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -20,6 +21,10 @@ from agent import run_agent
 
 MAX_FILE_BYTES = 20 * 1024 * 1024
 PROFILE_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
+# Only these variables are imported from ~/.bashrc: LLM credentials/config and proxies.
+BASHRC_PREFIXES = ("ANTHROPIC_", "CLAUDE_", "QGENIE_")
+BASHRC_NAMES = {"http_proxy", "https_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"}
+ENV_MARKER = b"\0__TUXAI_ENV__\0"
 
 
 def _safe_part(value: str) -> str:
@@ -41,6 +46,34 @@ def save_files(files: list[dict], workdir: Path, conversation: dict) -> list[Pat
         path.write_bytes(payload)
         saved.append(path)
     return saved
+
+
+def bashrc_env() -> dict[str, str]:
+    """Variables the user exports in ~/.bashrc, e.g. a QGenie token.
+
+    SSH forced commands don't read ~/.bashrc, and most .bashrc files return early when not
+    interactive, so run an interactive bash and read its environment after a marker that
+    separates it from anything .bashrc prints.
+    """
+    if not (Path.home() / ".bashrc").is_file():
+        return {}
+    try:
+        result = subprocess.run(
+            ["bash", "-ic", "printf '\\0__TUXAI_ENV__\\0'; env -0"],
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    _, found, env_part = result.stdout.partition(ENV_MARKER)
+    if not found:
+        return {}
+    env = {}
+    for entry in env_part.split(b"\0"):
+        name, eq, value = entry.decode(errors="replace").partition("=")
+        # Only what .bashrc set or changed, not what bash inherited from this process.
+        if eq and (name.startswith(BASHRC_PREFIXES) or name in BASHRC_NAMES) and os.environ.get(name) != value:
+            env[name] = value
+    return env
 
 
 def load_profiles() -> dict[str, dict]:
@@ -174,6 +207,8 @@ async def main() -> None:
 
     request["prompt"] = prompt
     # Provider commands and credentials are configured locally on this devcompute.
+    # Note: Claude Code still lets the env block in ~/.claude/settings.json override these.
+    os.environ.update(bashrc_env())
     reply, session_id = await run_profile(profile_for(request), request, workdir)
     sys.stdout.write(json.dumps({"reply": reply, "session_id": session_id}) + "\n")
 
