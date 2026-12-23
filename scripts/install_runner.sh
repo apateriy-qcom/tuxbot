@@ -36,7 +36,8 @@ chmod 600 "$profiles"
 
 step 4 "Adding restricted dispatcher key to ~/.ssh/authorized_keys"
 command="/usr/bin/env PYTHONPATH= TUXAI_WORKDIR=$workdir TUXAI_PROFILES_FILE=$profiles $repo/.venv/bin/python $repo/remote_runner.py"
-mkdir -p -m 700 "$HOME/.ssh"
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"  # sshd ignores authorized_keys if ~/.ssh is group/world-writable
 touch "$HOME/.ssh/authorized_keys"
 chmod 600 "$HOME/.ssh/authorized_keys"
 if grep -qF "$(awk '{print $2}' <<<"$pubkey")" "$HOME/.ssh/authorized_keys"; then
