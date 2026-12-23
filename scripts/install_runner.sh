@@ -18,16 +18,23 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 workdir=${TUXAI_WORKDIR:-$repo/work}
 profiles=${TUXAI_PROFILES_FILE:-$HOME/.config/tuxai/profiles.json}
 
-unset PYTHONPATH  # Qualcomm hosts: /pkg/qct/lint/pymod shadows venv packages
-[ -x "$repo/.venv/bin/python" ] || python3 -m venv "$repo/.venv"
-"$repo/.venv/bin/pip" install -q -r "$repo/requirements.txt"
+step() { echo "==> [$1/5] $2" >&2; }
 
+unset PYTHONPATH  # Qualcomm hosts: /pkg/qct/lint/pymod shadows venv packages
+step 1 "Python virtualenv: $repo/.venv ($(python3 --version 2>&1))"
+[ -x "$repo/.venv/bin/python" ] || python3 -m venv "$repo/.venv"
+step 2 "Installing requirements (claude-agent-sdk is ~190 MB; this can take a few minutes on NFS)"
+"$repo/.venv/bin/pip" install --progress-bar on -r "$repo/requirements.txt" 2>&1 |
+  { grep -vE "^(Requirement already satisfied|DEPRECATION)" >&2 || true; }
+
+step 3 "Workdir $workdir and profiles $profiles"
 mkdir -p "$workdir" "$(dirname "$profiles")"
 [ -f "$profiles" ] || echo '{"claude": {"provider": "claude"}}' > "$profiles"
 chmod 600 "$profiles"
 [ -f "$HOME/.claude/settings.json" ] ||
   echo "warning: ~/.claude/settings.json not found; log Claude Code in to QGenie before using tuxAI" >&2
 
+step 4 "Adding restricted dispatcher key to ~/.ssh/authorized_keys"
 command="/usr/bin/env PYTHONPATH= TUXAI_WORKDIR=$workdir TUXAI_PROFILES_FILE=$profiles $repo/.venv/bin/python $repo/remote_runner.py"
 mkdir -p -m 700 "$HOME/.ssh"
 touch "$HOME/.ssh/authorized_keys"
@@ -38,6 +45,7 @@ else
   echo "restrict,command=\"$command\" $pubkey" >> "$HOME/.ssh/authorized_keys"
 fi
 
+step 5 "Done"
 echo
 echo "Installed. Send this targets.json entry to the tuxAI admin:"
 "$repo/.venv/bin/python" - "$command" "$profiles" <<'EOF'
