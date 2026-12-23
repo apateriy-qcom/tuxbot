@@ -35,6 +35,14 @@ class SessionStore:
                 )
                 """
             )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_owners (
+                    channel TEXT PRIMARY KEY,
+                    owner TEXT NOT NULL
+                )
+                """
+            )
             columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
             if "profile" not in columns:
                 db.execute("ALTER TABLE sessions ADD COLUMN profile TEXT NOT NULL DEFAULT 'claude'")
@@ -69,6 +77,20 @@ class SessionStore:
     def delete(self, channel: str, thread_ts: str) -> None:
         with self._connect() as db:
             db.execute("DELETE FROM sessions WHERE channel = ? AND thread_ts = ?", (channel, thread_ts))
+
+    def get_channel_owner(self, channel: str) -> str | None:
+        with self._connect() as db:
+            row = db.execute("SELECT owner FROM channel_owners WHERE channel = ?", (channel,)).fetchone()
+        return row[0] if row else None
+
+    def set_channel_owner(self, channel: str, owner: str) -> None:
+        """Record the allowed person who added tuxAI to this shared channel."""
+        with self._connect() as db:
+            db.execute(
+                "INSERT INTO channel_owners (channel, owner) VALUES (?, ?) "
+                "ON CONFLICT(channel) DO UPDATE SET owner = excluded.owner",
+                (channel, owner),
+            )
 
     def set_agent_session_id(self, channel: str, thread_ts: str, session_id: str | None) -> None:
         with self._connect() as db:

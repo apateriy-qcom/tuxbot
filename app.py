@@ -28,7 +28,8 @@ WELCOME_REQUESTS = {"", "hi", "hello", "help", "start"}
 
 app = AsyncApp(token=os.environ["SLACK_BOT_TOKEN"])
 MAX_CONCURRENCY = int(os.environ.get("TUXAI_MAX_CONCURRENCY") or os.environ.get("TUXBOT_MAX_CONCURRENCY", "2"))
-# Per user: each owner runs on their own devcompute, so one user's long builds must not block others.
+# Per session owner: each owner runs on their own devcompute, so one owner's long builds
+# must not block another owner's sessions.
 user_runs: defaultdict[str, asyncio.Semaphore] = defaultdict(lambda: asyncio.Semaphore(MAX_CONCURRENCY))
 thread_locks: defaultdict[tuple[str, str], asyncio.Lock] = defaultdict(asyncio.Lock)
 tasks: set[asyncio.Task] = set()  # keep references so running tasks aren't garbage collected
@@ -98,20 +99,22 @@ def session_reference(session) -> str:
     return f"{session.channel}/{session.thread_ts}"
 
 
-def response_prefix(session) -> str:
-    """Identify tuxAI, the session owner, and binding on every agent response."""
+def response_prefix(session, requester: str) -> str:
+    """Identify tuxAI, the requester, and the owner-backed session on every reply."""
     return (
-        f"*tuxAI* · User: <@{session.owner}> · "
+        f"*tuxAI* · Requested by: <@{requester}> · Owner: <@{session.owner}> · "
         f"Session: `{session_reference(session)}` · Profile: `{session.profile}`\n\n"
     )
 
 
-def welcome_message(session) -> str:
+def welcome_message(session, requester: str) -> str:
     """Provide a local welcome without spending an agent turn or token."""
-    return f"""Hi <@{session.owner}>! I'm *tuxAI* — happy to help with Linux kernel work on this devcompute.
+    owner_note = "your" if requester == session.owner else f"<@{session.owner}>'s"
+    return f"""Hi <@{requester}>! I'm *tuxAI* — happy to help with Linux kernel work on this devcompute.
 
 *Your tuxAI session:* `{session_reference(session)}`
 *Profile:* `{session.profile}`
+*Session owner:* <@{session.owner}> — this session runs on {owner_note} devcompute and uses their configured provider.
 
 A few things I can do:
 
@@ -139,16 +142,23 @@ async def handle(event: dict, client) -> None:
     key = (channel, thread_ts)
     text = re.sub(r"<@[A-Z0-9]+>", "", event.get("text", "")).strip()
     requested_profile, new_session, text = session_options(text)
-    if user not in targets:
-        await reject(event, client, "You are not permitted to use tuxAI.")
-        return
     assert session_store is not None and runner is not None
-    target = targets[user]
     async with thread_locks[key]:
         # Serializing lifecycle changes with turns prevents --new from overwriting an active session.
         session = session_store.get(channel, thread_ts)
-        if session and session.owner != user:
-            await reject(event, client, "This tuxAI session belongs to a different user. Start a new thread or DM.")
+        owner = session.owner if session else (user if is_dm else session_store.get_channel_owner(channel))
+        if owner is None:
+            if user not in targets:
+                await reject(event, client, "tuxAI must be added to this channel by a permitted user before it can be used.")
+                return
+            # Compatibility for a channel where tuxAI was already present before ownership tracking.
+            owner = user
+            session_store.set_channel_owner(channel, owner)
+        if owner not in targets:
+            await reject(event, client, "This tuxAI session owner is no longer configured. Contact the tuxAI administrator.")
+            return
+        if user != owner and (new_session or requested_profile):
+            await reject(event, client, "Only the tuxAI session owner can reset the session or change its profile.")
             return
         if new_session and session:
             session_store.delete(channel, thread_ts)
@@ -156,16 +166,17 @@ async def handle(event: dict, client) -> None:
         if session and requested_profile and requested_profile != session.profile:
             await reject(event, client, "This session already has a profile. Use `--new --profile <name>` to start over.")
             return
+        target = targets[owner]
         profile_name = requested_profile or (session.profile if session else target.default_profile)
         if profile_name not in target.profiles:
             await reject(event, client, f"Profile `{profile_name}` is not configured for your tuxAI session.")
             return
         is_new_session = session is None
-        session = session or session_store.get_or_create(channel, thread_ts, user, profile_name)
+        session = session or session_store.get_or_create(channel, thread_ts, owner, profile_name)
         # A bare mention or greeting starts an owned session and shows the local help text.
         # It intentionally does not create a billable provider session until the first request.
         if is_new_session and not new_session and text.casefold().strip() in WELCOME_REQUESTS:
-            await reject(event, client, welcome_message(session))
+            await reject(event, client, welcome_message(session, user))
             return
 
         await client.reactions_add(channel=channel, timestamp=event["ts"], name="eyes")
@@ -177,10 +188,13 @@ async def handle(event: dict, client) -> None:
         ok = True
         try:
             files = await download_files(event.get("files", []), client.token)
-            prompt = f"Requester: <@{user}> (permitted user; runs on this user's devcompute)\n"
+            prompt = (
+                f"Requester: <@{user}> (participant in a session owned by <@{session.owner}>; "
+                "runs on the owner's devcompute)\n"
+            )
             prompt += f"\n{text or 'Please analyse the attached files.'}"
 
-            async with user_runs[user]:
+            async with user_runs[session.owner]:
                 current_session = session_store.get(channel, thread_ts)
                 assert current_session is not None
                 reply, agent_session_id = await runner.run(
@@ -189,13 +203,13 @@ async def handle(event: dict, client) -> None:
                 )
                 session_store.set_agent_session_id(channel, thread_ts, agent_session_id)
         except RemoteRunError as e:
-            log.warning("devcompute run failed for user=%s channel=%s: %s", user, channel, e)
+            log.warning("devcompute run failed for owner=%s requester=%s channel=%s: %s", session.owner, user, channel, e)
             reply, ok = "The devcompute agent is unavailable. Please try again or contact the tuxAI administrator.", False
         except Exception:
             log.exception("agent run failed")
             reply, ok = "Sorry, the tuxAI request failed. Please try again or contact the administrator.", False
 
-        reply = response_prefix(session) + reply
+        reply = response_prefix(session, user) + reply
         parts = chunks(reply)
         await client.chat_update(
             channel=channel, ts=placeholder["ts"], text=parts[0][:3000],
@@ -238,6 +252,8 @@ async def check_inviter(event: dict, client, bot_user_id: str) -> None:
         return
     inviter = event.get("inviter")
     if inviter in targets:
+        assert session_store is not None
+        session_store.set_channel_owner(event["channel"], inviter)
         return
     # Fail closed: an add without a recorded inviter can't be attributed to a permitted user.
     log.warning("leaving channel=%s: added by non-permitted inviter=%s", event["channel"], inviter)

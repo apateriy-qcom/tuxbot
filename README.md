@@ -17,10 +17,12 @@ Slack thread / DM ──► shared tuxAI dispatcher ──SSH──► developer
 - The allowlist is the set of Slack member IDs in the service-account-owned
   `TUXAI_TARGETS_FILE`; everyone else is rejected before files are downloaded or an
   agent is contacted.
-- The first permitted requester owns a Slack thread. A different permitted user
-  cannot join or take over that session; they start their own thread or DM.
-- A channel root mention creates one session with a selected profile. Replies in its Slack
-  thread resume that same remote agent session. A DM is one continuing session per DM channel.
+- An allowlisted user must add tuxAI to a shared channel. That person becomes the channel owner:
+  their devcompute, profile, and provider credentials back every tuxAI session in that channel.
+  Any channel participant may then contribute to an established thread, including people outside
+  the allowlist; they cannot reset the owner's session or change its profile.
+- A channel root mention creates one owner-backed session with a selected profile. Replies in its
+  Slack thread resume that same remote agent session. A DM is one continuing session per DM channel.
 - `sessions.sqlite3` on the shared host persists the Slack-to-agent session ID and profile across
   dispatcher restarts. It contains no API keys.
 - Slack files are downloaded only after authorization and are copied over SSH to the
@@ -156,9 +158,9 @@ message, shared dispatcher restart, or target-file edit is needed.
 
 ## Session behavior
 
-- In a channel: mention `@tuxAI --profile codex <request>` in a new root message. Omit
-  `--profile` to use the configured default. Continue the work in that Slack thread; it
-  stays on the creator's devcompute and selected agent session.
+- In a channel: an allowlisted person adds tuxAI and becomes its owner. Any participant can then
+  mention `@tuxAI <request>` in a channel thread; it runs on the owner's devcompute and selected
+  agent session. Only the owner may use `--new` or select/change a profile.
 - A bare mention, `hi`, `hello`, `help`, or `start` opens an owned tuxAI session and returns
   a local welcome showing the Slack user, selected profile, and stable `channel/thread`
   session reference. It does not consume an agent turn; the first substantive request starts

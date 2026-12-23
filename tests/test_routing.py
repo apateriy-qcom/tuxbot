@@ -42,10 +42,12 @@ class FakeRunner:
     def __init__(self):
         self.session_ids = []
         self.profiles = []
+        self.target_ids = []
 
-    async def run(self, _target, *, session_id, profile_name, **_kwargs):
+    async def run(self, target, *, session_id, profile_name, **_kwargs):
         self.session_ids.append(session_id)
         self.profiles.append(profile_name)
+        self.target_ids.append(target.slack_user_id)
         return "remote answer", "claude-session-1"
 
 
@@ -83,8 +85,8 @@ class RoutingTest(unittest.TestCase):
         tuxai_app.runner = None
 
     @staticmethod
-    def event(user, *, ts="1.0", thread_ts=None, text="<@BOT> analyse this panic"):
-        result = {"channel": "C1", "user": user, "ts": ts, "text": text}
+    def event(user, *, channel="C1", ts="1.0", thread_ts=None, text="<@BOT> analyse this panic"):
+        result = {"channel": channel, "user": user, "ts": ts, "text": text}
         if thread_ts:
             result["thread_ts"] = thread_ts
         return result
@@ -92,7 +94,10 @@ class RoutingTest(unittest.TestCase):
     def test_unlisted_user_is_rejected_before_runner(self):
         asyncio.run(tuxai_app.handle(self.event("UZ"), self.client))
         self.assertEqual(self.runner.session_ids, [])
-        self.assertEqual(self.client.posts[0]["text"], "You are not permitted to use tuxAI.")
+        self.assertEqual(
+            self.client.posts[0]["text"],
+            "tuxAI must be added to this channel by a permitted user before it can be used.",
+        )
 
     def test_initial_greeting_identifies_tuxai_owner_and_session(self):
         asyncio.run(tuxai_app.handle(self.event("UX", text="<@BOT> hello"), self.client))
@@ -110,11 +115,28 @@ class RoutingTest(unittest.TestCase):
         asyncio.run(tuxai_app.handle(self.event("UX", ts="1.1", thread_ts="1.0"), self.client))
         self.assertEqual(self.runner.session_ids, [None, "claude-session-1"])
 
-    def test_other_permitted_user_cannot_take_over_thread(self):
+    def test_any_channel_participant_uses_the_owner_session_and_devcompute(self):
         asyncio.run(tuxai_app.handle(self.event("UX"), self.client))
-        asyncio.run(tuxai_app.handle(self.event("UY", ts="1.1", thread_ts="1.0"), self.client))
+        asyncio.run(tuxai_app.handle(self.event("UZ", ts="1.1", thread_ts="1.0"), self.client))
+        self.assertEqual(self.runner.session_ids, [None, "claude-session-1"])
+        self.assertEqual(self.runner.target_ids, ["UX", "UX"])
+        self.assertTrue(self.client.updates[-1]["text"].startswith(
+            "*tuxAI* · Requested by: <@UZ> · Owner: <@UX> · Session: `C1/1.0` · Profile: `claude`\n\n"
+        ))
+
+    def test_channel_participant_can_start_the_owner_session(self):
+        tuxai_app.session_store.set_channel_owner("C1", "UX")
+        asyncio.run(tuxai_app.handle(self.event("UZ"), self.client))
+        self.assertEqual(self.runner.target_ids, ["UX"])
+        self.assertEqual(tuxai_app.session_store.get("C1", "1.0").owner, "UX")
+
+    def test_guest_cannot_reset_or_change_the_owner_profile(self):
+        asyncio.run(tuxai_app.handle(self.event("UX"), self.client))
+        asyncio.run(tuxai_app.handle(
+            self.event("UZ", ts="1.1", thread_ts="1.0", text="<@BOT> --new --profile codex help"), self.client
+        ))
         self.assertEqual(self.runner.session_ids, [None])
-        self.assertIn("belongs to a different user", self.client.posts[-1]["text"])
+        self.assertIn("Only the tuxAI session owner", self.client.posts[-1]["text"])
 
     def test_owner_can_select_an_allowlisted_profile_on_first_turn(self):
         asyncio.run(tuxai_app.handle(self.event("UX", text="<@BOT> --profile codex analyse this panic"), self.client))
@@ -132,7 +154,7 @@ class RoutingTest(unittest.TestCase):
     def test_agent_reply_identifies_owner_session_and_profile(self):
         asyncio.run(tuxai_app.handle(self.event("UX"), self.client))
         self.assertTrue(self.client.updates[0]["text"].startswith(
-            "*tuxAI* · User: <@UX> · Session: `C1/1.0` · Profile: `claude`\n\n"
+            "*tuxAI* · Requested by: <@UX> · Owner: <@UX> · Session: `C1/1.0` · Profile: `claude`\n\n"
         ))
 
     def test_concurrency_limit_is_per_user(self):
@@ -143,8 +165,8 @@ class RoutingTest(unittest.TestCase):
         async def scenario():
             runner.release = asyncio.Event()
             runs = [
-                asyncio.create_task(tuxai_app.handle(self.event(user, ts=ts), self.client))
-                for user, ts in (("UX", "1.0"), ("UX", "2.0"), ("UY", "3.0"))
+                asyncio.create_task(tuxai_app.handle(self.event(user, channel=channel, ts=ts), self.client))
+                for user, channel, ts in (("UX", "C1", "1.0"), ("UX", "C1", "2.0"), ("UY", "C2", "3.0"))
             ]
             for _ in range(20):
                 await asyncio.sleep(0)
@@ -173,6 +195,7 @@ class RoutingTest(unittest.TestCase):
         asyncio.run(tuxai_app.check_inviter(event, self.client, "UBOT"))
         self.assertEqual(self.client.left, [])
         self.assertEqual(self.client.posts, [])
+        self.assertEqual(tuxai_app.session_store.get_channel_owner("C9"), "UX")
 
     def test_other_members_joining_are_ignored(self):
         event = {"type": "member_joined_channel", "user": "UZ", "channel": "C9", "inviter": "UZ"}
